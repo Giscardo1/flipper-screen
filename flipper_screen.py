@@ -9,14 +9,20 @@ Usage:
     python3 flipper_screen.py                  # saves flipper_screen.png
     python3 flipper_screen.py out.png --scale 4
     python3 flipper_screen.py --ascii          # prints the screen in the terminal
+    python3 flipper_screen.py --both           # saves the PNG and prints the text
+    python3 flipper_screen.py --delay 2        # waits 2 s before the capture
     python3 flipper_screen.py --port /dev/ttyACM0
+
+Apps drawn sideways (e.g. Tetris) are turned upright automatically.
 
 Close qFlipper (or any app using the Flipper's serial port) before running.
 """
 import argparse
 import glob
+import struct
 import sys
 import time
+import zlib
 
 import serial  # pyserial
 
@@ -80,6 +86,9 @@ GUI_START_SCREEN_STREAM = 20
 GUI_STOP_SCREEN_STREAM = 21
 GUI_SCREEN_FRAME = 22
 
+# PB_Gui.ScreenOrientation
+HORIZONTAL, HORIZONTAL_FLIP, VERTICAL, VERTICAL_FLIP = 0, 1, 2, 3
+
 # --- serial / RPC ----------------------------------------------------------------
 
 def find_port():
@@ -101,7 +110,7 @@ def grab_frame(port, timeout=8.0):
         time.sleep(0.5)
         s.read(s.in_waiting or 1)  # command echo
         s.write(main_msg(1, GUI_START_SCREEN_STREAM))
-        buf, frame, end = b"", None, time.time() + timeout
+        buf, frame, orientation, end = b"", None, HORIZONTAL, time.time() + timeout
         while frame is None and time.time() < end:
             buf += s.read(s.in_waiting or 1)
             while buf:
@@ -117,6 +126,8 @@ def grab_frame(port, timeout=8.0):
                         for n2, w2, v2 in fields(val):
                             if n2 == 1 and w2 == 2:
                                 frame = v2
+                            elif n2 == 2 and w2 == 0:
+                                orientation = v2
                 if frame is not None:
                     break
         s.write(main_msg(2, GUI_STOP_SCREEN_STREAM))
@@ -127,30 +138,49 @@ def grab_frame(port, timeout=8.0):
         s.close()
     if not frame or len(frame) < WIDTH * HEIGHT // 8:
         sys.exit("No screen frame received (is qFlipper open?).")
-    return frame
+    return frame, orientation
 
 
 def pixel(frame, x, y):
     return frame[x + (y // 8) * WIDTH] >> (y % 8) & 1
 
 
-def to_png(frame, path, scale):
-    from PIL import Image  # pillow
-    img = Image.new("RGB", (WIDTH, HEIGHT), (255, 140, 0))
-    px = img.load()
-    for x in range(WIDTH):
-        for y in range(HEIGHT):
-            if pixel(frame, x, y):
-                px[x, y] = (0, 0, 0)
-    img.resize((WIDTH * scale, HEIGHT * scale), Image.NEAREST).save(path)
+def upright(frame, orientation):
+    """Width, height and pixel lookup with the frame turned the way it is read."""
+    if orientation == VERTICAL:  # rotate 90 degrees clockwise
+        return HEIGHT, WIDTH, lambda x, y: pixel(frame, y, HEIGHT - 1 - x)
+    if orientation == VERTICAL_FLIP:  # rotate 90 degrees counter-clockwise
+        return HEIGHT, WIDTH, lambda x, y: pixel(frame, WIDTH - 1 - y, x)
+    if orientation == HORIZONTAL_FLIP:  # rotate 180 degrees
+        return WIDTH, HEIGHT, lambda x, y: pixel(frame, WIDTH - 1 - x, HEIGHT - 1 - y)
+    return WIDTH, HEIGHT, lambda x, y: pixel(frame, x, y)
 
 
-def to_ascii(frame):
+def to_png(frame, orientation, path, scale):
+    """Write black pixels on the orange backlight; standard library only."""
+    w, h, px = upright(frame, orientation)
+    on, off = b"\x00\x00\x00", b"\xff\x8c\x00"
+    raw = bytearray()
+    for y in range(h):
+        row = b"".join((on if px(x, y) else off) * scale for x in range(w))
+        raw += (b"\x00" + row) * scale
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    ihdr = struct.pack(">IIBBBBB", w * scale, h * scale, 8, 2, 0, 0, 0)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+
+
+def to_ascii(frame, orientation):
+    w, h, px = upright(frame, orientation)
     rows = []
-    for y in range(0, HEIGHT, 2):  # two pixel rows per text line
+    for y in range(0, h, 2):  # two pixel rows per text line
         line = ""
-        for x in range(WIDTH):
-            top, bot = pixel(frame, x, y), pixel(frame, x, y + 1)
+        for x in range(w):
+            top, bot = px(x, y), px(x, y + 1)
             line += "█" if top and bot else "▀" if top else "▄" if bot else " "
         rows.append(line.rstrip())
     return "\n".join(rows)
@@ -162,12 +192,18 @@ def main():
     ap.add_argument("--port", help="serial port (auto-detected if omitted)")
     ap.add_argument("--scale", type=int, default=5, help="PNG scale factor (default 5)")
     ap.add_argument("--ascii", action="store_true", help="print the screen as text instead of saving a PNG")
+    ap.add_argument("--both", action="store_true", help="save the PNG and also print the text")
+    ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait before the capture")
     args = ap.parse_args()
-    frame = grab_frame(args.port or find_port())
-    if args.ascii:
-        print(to_ascii(frame))
-    else:
-        to_png(frame, args.output, args.scale)
+    if not 1 <= args.scale <= 16:
+        sys.exit("--scale must be between 1 and 16.")
+    if args.delay > 0:
+        time.sleep(args.delay)
+    frame, orientation = grab_frame(args.port or find_port())
+    if args.ascii or args.both:
+        print(to_ascii(frame, orientation))
+    if not args.ascii:
+        to_png(frame, orientation, args.output, args.scale)
         print("Saved", args.output)
 
 
