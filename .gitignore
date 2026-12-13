@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+flipper_screen.png
+.DS_Store
